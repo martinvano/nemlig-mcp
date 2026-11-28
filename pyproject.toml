@@ -8,9 +8,11 @@ license = { text = "MIT" }
 dependencies = [
     "mcp>=2.0.0",
     # Needs the library-friendly fixes merged in eisbaw/nemlig_cli#3 (tty-gated
-    # spinner, optional deps as extras). Not on PyPI, so installed from git;
-    # uv.lock pins the exact commit.
-    "nemlig-cli @ git+https://github.com/eisbaw/nemlig_cli.git@main",
+    # spinner, optional deps as extras). Not on PyPI, so installed from git.
+    # Pinned to a reviewed commit SHA rather than `main`, so neither a stray
+    # `uv lock --upgrade` nor a push to upstream can change the code that
+    # handles the account password. Bump deliberately, after reading the diff.
+    "nemlig-cli @ git+https://github.com/eisbaw/nemlig_cli.git@de1c26d30f4fffb3db32aa11c00df0286a127e8c",
 ]
 
 [project.scripts]

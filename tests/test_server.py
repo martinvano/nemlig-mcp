@@ -12,13 +12,19 @@ import pytest
 import requests
 from pydantic import ValidationError
 
+from requests.adapters import HTTPAdapter
+
+from nemlig_mcp import client as client_module
 from nemlig_mcp import server as server_module
 from nemlig_mcp._compat import quiet
 from nemlig_mcp.privacy import REDACTED, scrub
 from nemlig_mcp.server import (
     MAX_BATCH_ITEMS,
+    MAX_QUANTITY,
     MAX_RETRIES,
     BasketItem,
+    get_order_details,
+    get_order_history,
     server,
     set_basket_quantities,
     set_basket_quantity,
@@ -370,3 +376,146 @@ def test_quiet_keeps_stdout_clean():
         sys.stdout = real_stdout
 
     assert captured.getvalue() == ""
+
+
+def test_set_basket_quantity_rejects_an_absurd_quantity():
+    """The model picks this number; a typo or injected text must not reach nemlig."""
+    with pytest.raises(ValueError, match="between 0 and"):
+        set_basket_quantity("701025", MAX_QUANTITY + 1)
+
+
+def test_set_basket_quantity_accepts_the_maximum():
+    with fake_client(lambda *args: {"Lines": []}):
+        set_basket_quantity("701025", MAX_QUANTITY)
+
+
+def test_basket_item_rejects_a_quantity_above_the_maximum():
+    with pytest.raises(ValidationError):
+        BasketItem(product_id="701025", quantity=MAX_QUANTITY + 1)
+    assert BasketItem(product_id="701025", quantity=MAX_QUANTITY).quantity == MAX_QUANTITY
+
+
+RAW_ORDER_HISTORY = {
+    "NumberOfPages": 3,
+    "Orders": [
+        {
+            "Id": 4711,
+            "OrderNumber": "123456",
+            "OrderDate": "2026-11-25T06:07:18Z",
+            "Status": 4,
+            "SubTotal": 700.0,
+            "Total": 729.0,
+            "DeliveryTime": {
+                "Start": "2026-11-27T16:00:00",
+                "End": "2026-11-27T17:00:00",
+                "DriverName": "a driver",
+            },
+            # Not on any denylist: only an allowlist keeps these out.
+            "DeliveryAddress": {"StreetName": "Vesterbrogade"},
+            "StreetName": "Vesterbrogade",
+            "PostalCode": 1620,
+            "FirstName": "Anders",
+        }
+    ],
+}
+
+
+def test_get_order_history_returns_summary_fields_only():
+    with mock.patch("nemlig_mcp.server.get_client") as get_client:
+        get_client.return_value.call = lambda fn, *args: RAW_ORDER_HISTORY
+        result = get_order_history()
+
+    assert result == {
+        "NumberOfPages": 3,
+        "Orders": [
+            {
+                "Id": 4711,
+                "OrderNumber": "123456",
+                "OrderDate": "2026-11-25T06:07:18Z",
+                "Status": 4,
+                "SubTotal": 700.0,
+                "Total": 729.0,
+                "DeliveryTime": {
+                    "Start": "2026-11-27T16:00:00",
+                    "End": "2026-11-27T17:00:00",
+                },
+            }
+        ],
+    }
+    assert "Vesterbrogade" not in repr(result)
+    assert "Anders" not in repr(result)
+
+
+def test_get_order_history_tolerates_an_unexpected_shape():
+    with mock.patch("nemlig_mcp.server.get_client") as get_client:
+        get_client.return_value.call = lambda fn, *args: {"Orders": ["junk", None], "Other": 1}
+        assert get_order_history() == {"Orders": []}
+
+
+def test_get_order_details_returns_line_items_only():
+    raw = {
+        "Lines": [
+            {
+                "ProductNumber": "701025",
+                "ProductName": "Cocio kakaomælk",
+                "Description": "4 x 25 cl",
+                "Quantity": 2,
+                "AverageItemPrice": 23.75,
+                "Amount": 47.5,
+                "HasCampaign": False,
+                "InternalTrackingBlob": {"x": 1},
+            }
+        ],
+        "DeliveryAddress": {"StreetName": "Vesterbrogade"},
+        "SomeNewContactField": "+4512345678",
+    }
+    with mock.patch("nemlig_mcp.server.get_client") as get_client:
+        get_client.return_value.call = lambda fn, *args: raw
+        result = get_order_details(4711)
+
+    assert result == {
+        "Lines": [
+            {
+                "ProductNumber": "701025",
+                "ProductName": "Cocio kakaomælk",
+                "Description": "4 x 25 cl",
+                "Quantity": 2,
+                "AverageItemPrice": 23.75,
+                "Amount": 47.5,
+                "HasCampaign": False,
+            }
+        ]
+    }
+
+
+def test_timeout_adapter_fills_in_a_missing_timeout():
+    seen: dict = {}
+
+    def fake_send(self, request, **kwargs):
+        seen.update(kwargs)
+        return "response"
+
+    adapter = client_module._TimeoutAdapter()
+    with mock.patch.object(HTTPAdapter, "send", fake_send):
+        # requests passes timeout=None explicitly when the caller set none.
+        adapter.send(object(), timeout=None)
+    assert seen["timeout"] == client_module.REQUEST_TIMEOUT_SECONDS
+
+
+def test_timeout_adapter_keeps_an_explicit_timeout():
+    seen: dict = {}
+
+    def fake_send(self, request, **kwargs):
+        seen.update(kwargs)
+
+    with mock.patch.object(HTTPAdapter, "send", fake_send):
+        client_module._TimeoutAdapter().send(object(), timeout=3)
+    assert seen["timeout"] == 3
+
+
+def test_logged_in_session_gets_the_timeout_adapter():
+    session = requests.Session()
+    tokens = nemlig_cli.AuthTokens(xsrf_token="x", bearer_token="b", session=session)
+
+    assert client_module._with_timeouts(tokens) is tokens
+    assert isinstance(session.get_adapter("https://www.nemlig.com/webapi/x"), client_module._TimeoutAdapter)

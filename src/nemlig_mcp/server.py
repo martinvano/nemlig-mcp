@@ -96,6 +96,35 @@ BASKET_LINE_FIELDS = (
     "CampaignAttribute",
 )
 
+# Order tools return an allowlist, not "everything minus known personal fields":
+# a denylist silently leaks any personal field nemlig adds or that was never
+# listed. These names are the ones nemlig_cli itself reads from the responses.
+ORDER_HISTORY_FIELDS = ("Orders", "NumberOfPages")
+ORDER_FIELDS = (
+    "Id",
+    "OrderNumber",
+    "OrderDate",
+    "Status",
+    "SubTotal",
+    "Total",
+    "DeliveryTime",
+)
+ORDER_DELIVERY_TIME_FIELDS = ("Start", "End")
+ORDER_LINE_FIELDS = (
+    "ProductNumber",
+    "ProductName",
+    "Description",
+    "Quantity",
+    "AverageItemPrice",
+    "Amount",
+    "HasCampaign",
+)
+
+# Upper bound for one product's quantity. The model chooses this number, and an
+# absurd one (a typo, a misread recipe, injected text in a product description)
+# is cheap to refuse here and tedious to undo in a real basket.
+MAX_QUANTITY = 99
+
 FULL_BASKET_DESCRIPTION = (
     "Return every field nemlig.com sends. Large: tens of KB for a typical "
     "basket. Leave false unless a field outside the summary is needed."
@@ -109,7 +138,11 @@ class BasketItem(BaseModel):
     quantity: int = Field(
         default=1,
         ge=0,
-        description="Units the basket should end up with. 0 removes the product.",
+        le=MAX_QUANTITY,
+        description=(
+            f"Units the basket should end up with, 0 to {MAX_QUANTITY}. "
+            "0 removes the product."
+        ),
     )
 
 
@@ -162,6 +195,32 @@ def _present_basket(basket: dict[str, Any], full: bool) -> dict[str, Any]:
     return summary
 
 
+def _present_orders(history: dict[str, Any]) -> dict[str, Any]:
+    """Reduce an order-history response to summary fields only."""
+    history = scrub(history)
+    presented = _pick(history, ORDER_HISTORY_FIELDS)
+    if isinstance(presented.get("Orders"), list):
+        orders = []
+        for order in presented["Orders"]:
+            if not isinstance(order, dict):
+                continue
+            order = _pick(order, ORDER_FIELDS)
+            if isinstance(order.get("DeliveryTime"), dict):
+                order["DeliveryTime"] = _pick(order["DeliveryTime"], ORDER_DELIVERY_TIME_FIELDS)
+            orders.append(order)
+        presented["Orders"] = orders
+    return presented
+
+
+def _present_order_details(details: dict[str, Any]) -> dict[str, Any]:
+    """Reduce one order to its line items; everything else is dropped."""
+    details = scrub(details)
+    lines = details.get("Lines")
+    if not isinstance(lines, list):
+        return {"Lines": []}
+    return {"Lines": [_pick(line, ORDER_LINE_FIELDS) for line in lines if isinstance(line, dict)]}
+
+
 def _apply_quantity(item: BasketItem) -> dict[str, Any]:
     """Set one product's quantity, reporting the outcome instead of raising."""
     _, attempts, error = _retrying(
@@ -189,7 +248,7 @@ def search_products(query: str, limit: int = 10) -> list[dict[str, Any]]:
         Id with get_product_details or set_basket_quantity.
     """
     limit = max(1, min(limit, 50))
-    return get_client().call(nemlig_cli.search_products, query, limit)
+    return scrub(get_client().call(nemlig_cli.search_products, query, limit))
 
 
 @server.tool(annotations=READ_ONLY)
@@ -200,7 +259,7 @@ def get_product_details(product_id: str) -> dict[str, Any]:
         product_id: Product Id from search_products, e.g. "5070417".
     """
     try:
-        return get_client().call(nemlig_cli.get_product_details, product_id)
+        return scrub(get_client().call(nemlig_cli.get_product_details, product_id))
     except nemlig_cli.ProductNotFoundError as exc:
         raise ValueError(f"No product with id {product_id!r}: {exc}") from exc
 
@@ -237,13 +296,14 @@ def set_basket_quantity(
 
     Args:
         product_id: Product Id from search_products, e.g. "5070417".
-        quantity: Units the basket should end up with. 0 removes the product.
+        quantity: Units the basket should end up with, 0 to 99. 0 removes the
+            product.
 
     Returns:
         The updated basket, summarised as in get_basket unless full_basket.
     """
-    if quantity < 0:
-        raise ValueError(f"quantity must be 0 or greater, got {quantity}")
+    if not 0 <= quantity <= MAX_QUANTITY:
+        raise ValueError(f"quantity must be between 0 and {MAX_QUANTITY}, got {quantity}")
     return _present_basket(
         get_client().call(nemlig_cli.add_to_basket, product_id, quantity), full_basket
     )
@@ -311,11 +371,12 @@ def get_order_history(skip: int = 0, take: int = 10) -> dict[str, Any]:
         take: Number of orders to return (1-50).
 
     Returns:
-        Orders with Id, OrderNumber, Total and delivery window. Use Id with
-        get_order_details. Addresses are redacted.
+        Orders with Id, OrderNumber, OrderDate, Status, SubTotal, Total and
+        delivery window. Use Id with get_order_details. Nothing else nemlig
+        sends is returned, so no address or contact details.
     """
     take = max(1, min(take, 50))
-    return scrub(get_client().call(nemlig_cli.get_order_history, max(0, skip), take))
+    return _present_orders(get_client().call(nemlig_cli.get_order_history, max(0, skip), take))
 
 
 @server.tool(annotations=READ_ONLY)
@@ -324,8 +385,12 @@ def get_order_details(order_id: int) -> dict[str, Any]:
 
     Args:
         order_id: Numeric order Id from get_order_history (not OrderNumber).
+
+    Returns:
+        Lines, each with ProductNumber, ProductName, Description, Quantity,
+        AverageItemPrice, Amount and HasCampaign. Nothing else is returned.
     """
-    return scrub(get_client().call(nemlig_cli.get_order_details, order_id))
+    return _present_order_details(get_client().call(nemlig_cli.get_order_details, order_id))
 
 
 def main() -> None:
