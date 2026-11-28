@@ -60,8 +60,17 @@ sum a caller likely intended, so that is rejected up front.
 
 Basket and order responses embed the account holder's name, street address and
 phone number. Everything a tool returns lands in the model's context and in the
-conversation transcript, so those fields are replaced with a marker before they
-leave the server. See [`privacy.py`](src/nemlig_mcp/privacy.py).
+conversation transcript, so personal data is removed before it leaves the server:
+
+- `get_order_history` and `get_order_details` return an **allowlist** of fields
+  (ids, dates, status, totals, delivery window, line items). Anything else nemlig
+  sends, including personal fields added later, is dropped.
+- `get_basket` returns an allowlisted summary by default. With `full_basket` it
+  returns everything nemlig sends, minus a **denylist** of known personal fields
+  ([`privacy.py`](src/nemlig_mcp/privacy.py)), which is best-effort only.
+
+A single product's quantity is capped at 99 per call, so a typo or a misread
+recipe cannot put an absurd number in the basket.
 
 ## Setup
 
@@ -122,7 +131,7 @@ and make sure the file is gitignored:
 ### 4. Verify
 
 ```bash
-uv run pytest                        # 20 tests, no network, no credentials
+uv run pytest                        # 35 tests, no network, no credentials
 uv run python tests/smoke_stdio.py   # spawns the server, lists its tools
 ```
 
@@ -149,7 +158,12 @@ Building this surfaced two problems in `nemlig_cli`, both fixed upstream in
 2. **Progress was written to stdout**, which on a stdio MCP server is the
    JSON-RPC transport. It now renders to stderr, and only when stderr is a tty.
 
-Because of that fix, `nemlig-cli` is pinned to a commit that includes it. The
+Because of that fix, `nemlig-cli` is pinned to an exact commit SHA in
+`pyproject.toml` (not `main`), so an upstream push cannot change the code that
+handles your password. Bump it deliberately after reading the diff. Run with
+`uv sync --locked` / `uv run --locked` so the lockfile is never silently
+re-resolved. The library sets no request timeouts, so this server adds default
+ones to the logged-in session; the login request itself remains unbounded. The
 `quiet()` wrapper in [`_compat.py`](src/nemlig_mcp/_compat.py) is kept anyway:
 a single stray `print()` anywhere in a dependency would corrupt the protocol
 stream, and that is cheap insurance against a failure mode this severe.
@@ -157,7 +171,7 @@ stream, and that is cheap insurance against a failure mode this severe.
 ## Development
 
 ```bash
-uv run pytest                        # 20 tests, no network, no credentials
+uv run pytest                        # 35 tests, no network, no credentials
 uv run python tests/smoke_stdio.py   # end-to-end over stdio
 ```
 

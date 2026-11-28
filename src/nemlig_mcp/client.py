@@ -17,6 +17,7 @@ from typing import Any, TypeVar
 import nemlig_cli
 import requests
 from nemlig_cli import AuthTokens
+from requests.adapters import HTTPAdapter
 
 from ._compat import quiet
 
@@ -25,6 +26,30 @@ T = TypeVar("T")
 # Nemlig issues bearer tokens with expires_in=300. Refresh early so a token
 # cannot lapse mid-request.
 TOKEN_TTL_SECONDS = 240
+
+# nemlig_cli passes no timeout to ``requests``, which then waits forever on a
+# stalled connection and would freeze the whole stdio server. (connect, read).
+REQUEST_TIMEOUT_SECONDS = (10.0, 30.0)
+
+
+class _TimeoutAdapter(HTTPAdapter):
+    """Apply a default timeout to requests that did not set one."""
+
+    def send(self, request, **kwargs):  # type: ignore[no-untyped-def]
+        # requests passes ``timeout=None`` explicitly when the caller gave none.
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = REQUEST_TIMEOUT_SECONDS
+        return super().send(request, **kwargs)
+
+
+def _with_timeouts(tokens: AuthTokens) -> AuthTokens:
+    """Make every later call on the logged-in session time out.
+
+    This cannot cover ``nemlig_cli.login`` itself, which builds its own session
+    internally; that single request is the one remaining unbounded wait.
+    """
+    tokens.session.mount("https://", _TimeoutAdapter())
+    return tokens
 
 
 class CredentialsError(RuntimeError):
@@ -78,7 +103,9 @@ class NemligClient:
             expired = time.monotonic() - self._issued_at >= TOKEN_TTL_SECONDS
             if force or self._tokens is None or expired:
                 with quiet():
-                    self._tokens = nemlig_cli.login(self._username, self._password)
+                    self._tokens = _with_timeouts(
+                        nemlig_cli.login(self._username, self._password)
+                    )
                 self._issued_at = time.monotonic()
             return self._tokens
 

@@ -16,9 +16,16 @@ PERSONAL_BLOCKS = frozenset({"InvoiceAddress", "DeliveryAddress"})
 
 # Individual identifying fields that appear outside those blocks.
 # DoorCode and UnattendedNotes give physical access to the home.
+#
+# KVHX (a Danish address-unit identifier), DebitorId (customer number), Notes,
+# CreditCardId, PaymentMethod and NemligAccount were found by comparing the key
+# names of live responses with this list; none were listed before. The order
+# tools no longer rely on this list (they use an allowlist), so it is the
+# backstop for ``get_basket(full_basket=True)``, which can still miss a field.
 PERSONAL_FIELDS = frozenset({
     "CustomerName", "MobileNumber", "PhoneNumber", "ContactPerson",
-    "Email", "DoorCode", "UnattendedNotes",
+    "Email", "DoorCode", "UnattendedNotes", "Notes",
+    "KVHX", "DebitorId", "CreditCardId", "PaymentMethod", "NemligAccount",
 })
 
 REDACTED = "[redacted by nemlig-mcp]"
