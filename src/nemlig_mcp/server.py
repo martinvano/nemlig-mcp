@@ -117,6 +117,8 @@ ORDER_LINE_FIELDS = (
     "Quantity",
     "AverageItemPrice",
     "Amount",
+    "DiscountAmount",
+    "CampaignName",
     "HasCampaign",
 )
 
@@ -388,7 +390,8 @@ def get_order_details(order_id: int) -> dict[str, Any]:
 
     Returns:
         Lines, each with ProductNumber, ProductName, Description, Quantity,
-        AverageItemPrice, Amount and HasCampaign. Nothing else is returned.
+        AverageItemPrice, Amount, DiscountAmount and CampaignName (the last
+        two only when present). Nothing else is returned.
     """
     return _present_order_details(get_client().call(nemlig_cli.get_order_details, order_id))
 

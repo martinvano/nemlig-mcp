@@ -519,3 +519,38 @@ def test_logged_in_session_gets_the_timeout_adapter():
 
     assert client_module._with_timeouts(tokens) is tokens
     assert isinstance(session.get_adapter("https://www.nemlig.com/webapi/x"), client_module._TimeoutAdapter)
+
+
+def test_scrub_covers_fields_found_in_live_responses():
+    """Seen in real basket/order responses, and absent from the first denylist."""
+    payload = {
+        "KVHX": "01010101",
+        "DebitorId": 12345,
+        "Notes": "leave at the door",
+        "CreditCardId": 7,
+        "PaymentMethod": {"Type": "card"},
+        "NemligAccount": {"Balance": 0},
+        "TotalPrice": 10.0,
+    }
+    result = scrub(payload)
+
+    assert result == {
+        "KVHX": REDACTED,
+        "DebitorId": REDACTED,
+        "Notes": REDACTED,
+        "CreditCardId": REDACTED,
+        "PaymentMethod": REDACTED,
+        "NemligAccount": REDACTED,
+        "TotalPrice": 10.0,
+    }
+
+
+def test_get_order_details_keeps_offer_and_discount_fields():
+    raw = {"Lines": [{"ProductName": "Smør", "Amount": 20.0, "DiscountAmount": 5.0,
+                      "CampaignName": "Tilbud", "RecipeUrl": "https://example.invalid/x"}]}
+    with mock.patch("nemlig_mcp.server.get_client") as get_client:
+        get_client.return_value.call = lambda fn, *args: raw
+        result = get_order_details(1)
+
+    assert result == {"Lines": [{"ProductName": "Smør", "Amount": 20.0,
+                                 "DiscountAmount": 5.0, "CampaignName": "Tilbud"}]}

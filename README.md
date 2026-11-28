@@ -131,7 +131,7 @@ and make sure the file is gitignored:
 ### 4. Verify
 
 ```bash
-uv run pytest                        # 33 tests, no network, no credentials
+uv run pytest                        # 35 tests, no network, no credentials
 uv run python tests/smoke_stdio.py   # spawns the server, lists its tools
 ```
 
@@ -171,7 +171,7 @@ stream, and that is cheap insurance against a failure mode this severe.
 ## Development
 
 ```bash
-uv run pytest                        # 33 tests, no network, no credentials
+uv run pytest                        # 35 tests, no network, no credentials
 uv run python tests/smoke_stdio.py   # end-to-end over stdio
 ```
 
