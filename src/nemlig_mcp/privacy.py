@@ -19,9 +19,18 @@ PERSONAL_BLOCKS = frozenset({"invoiceaddress", "deliveryaddress"})
 
 # Individual identifying fields that appear outside those blocks.
 # Door codes and delivery notes give physical access to the home.
+#
+# Matching is case-insensitive, so these are all lowercase. Besides the
+# upstream list, ``kvhx`` (a Danish address-unit identifier), ``debitorid``
+# (customer number), ``notes``, ``creditcardid``, ``paymentmethod`` and
+# ``nemligaccount`` were found by comparing the key names of live responses
+# with this list; none were listed before. The order tools no longer rely on
+# this list (they use an allowlist), so it is the backstop for
+# ``get_basket(full_basket=True)``, which can still miss a field.
 PERSONAL_FIELDS = frozenset({
     "customername", "customerid", "mobilenumber", "phonenumber", "contactperson",
     "email", "doorcode", "deliverydoorcode", "unattendednotes", "deliverymessage",
+    "notes", "kvhx", "debitorid", "creditcardid", "paymentmethod", "nemligaccount",
 })
 
 PERSONAL_KEYS = PERSONAL_BLOCKS | PERSONAL_FIELDS

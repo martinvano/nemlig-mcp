@@ -11,16 +11,20 @@ import nemlig_cli
 import pytest
 import requests
 from pydantic import ValidationError
+from requests.adapters import HTTPAdapter
 
+from nemlig_mcp import client as client_module
 from nemlig_mcp import server as server_module
 from nemlig_mcp._compat import quiet
 from nemlig_mcp.privacy import REDACTED, scrub
 from nemlig_mcp.server import (
     MAX_BATCH_ITEMS,
+    MAX_QUANTITY,
     MAX_RETRIES,
     BasketItem,
     get_order_details,
     get_order_history,
+    get_product_details,
     server,
     set_basket_quantities,
     set_basket_quantity,
@@ -395,7 +399,7 @@ def test_scrub_matches_camel_case_order_fields():
     }
 
 
-def test_get_order_details_reports_kroner_and_redacts_the_address():
+def test_get_order_details_reports_kroner_and_drops_the_delivery_details():
     """Order amounts arrive in øre; every other tool reports kroner."""
     with mock.patch("nemlig_mcp.server.get_client") as get_client:
         get_client.return_value.call = lambda fn, order_id: ORDER_DETAILS
@@ -404,7 +408,9 @@ def test_get_order_details_reports_kroner_and_redacts_the_address():
     assert result["price"] == 522.0
     assert result["summary"] == {"itemCount": 2, "total": 522.0}
     assert result["products"][0]["products"][0]["price"] == 59.9
-    assert result["deliveryDetails"]["deliveryAddress"] == REDACTED
+    assert "deliveryDetails" not in result
+    assert "Vesterbrogade" not in repr(result)
+    assert "1234" not in repr(result["products"])
 
 
 def test_get_order_details_rejects_an_unknown_order():
@@ -449,3 +455,211 @@ def test_quiet_keeps_stdout_clean():
         sys.stdout = real_stdout
 
     assert captured.getvalue() == ""
+
+
+def test_set_basket_quantity_rejects_an_absurd_quantity():
+    """The model picks this number; a typo or injected text must not reach nemlig."""
+    with pytest.raises(ValueError, match="between 0 and"):
+        set_basket_quantity("701025", MAX_QUANTITY + 1)
+
+
+def test_set_basket_quantity_accepts_the_maximum():
+    with fake_client(lambda *args: {"Lines": []}):
+        set_basket_quantity("701025", MAX_QUANTITY)
+
+
+def test_basket_item_rejects_a_quantity_above_the_maximum():
+    with pytest.raises(ValidationError):
+        BasketItem(product_id="701025", quantity=MAX_QUANTITY + 1)
+    assert BasketItem(product_id="701025", quantity=MAX_QUANTITY).quantity == MAX_QUANTITY
+
+
+RAW_ORDER = {
+    "id": "1012345678",
+    "hyperionId": "12345678",
+    "orderStatus": "Reorder",
+    "deliveryType": "Attended",
+    "price": {"value": 52200, "currency": "DKK"},
+    "timeslotInterval": {"start": "2026-01-04T06:00:00Z", "end": "2026-01-04T08:00:00Z", "driver": "x"},
+    "thumbnail": [{"source": "https://example.invalid/x.webp"}],
+    # Not on any denylist: only an allowlist keeps these out.
+    "recipientName": "Anders And",
+    "streetName": "Vesterbrogade",
+}
+
+
+def test_get_order_history_returns_summary_fields_only():
+    def call(fn, *args):
+        if fn is nemlig_cli.get_open_orders:
+            return [RAW_ORDER]
+        return {"totalCount": 1, "orders": [RAW_ORDER]}
+
+    with mock.patch("nemlig_mcp.server.get_client") as get_client:
+        get_client.return_value.call = call
+        result = get_order_history()
+
+    expected = {
+        "id": "1012345678",
+        "orderStatus": "Reorder",
+        "deliveryType": "Attended",
+        "price": 522.0,
+        "timeslotInterval": {"start": "2026-01-04T06:00:00Z", "end": "2026-01-04T08:00:00Z"},
+    }
+    assert result == {"open_orders": [expected], "delivered_orders": [expected], "delivered_total": 1}
+    assert "Vesterbrogade" not in repr(result)
+    assert "Anders" not in repr(result)
+    assert "hyperionId" not in repr(result)
+
+
+def test_get_order_history_tolerates_an_unexpected_shape():
+    def call(fn, *args):
+        if fn is nemlig_cli.get_open_orders:
+            return ["junk", None]
+        return {"orders": "not a list", "other": 1}
+
+    with mock.patch("nemlig_mcp.server.get_client") as get_client:
+        get_client.return_value.call = call
+        assert get_order_history() == {"open_orders": [], "delivered_orders": [], "delivered_total": None}
+
+
+def test_get_order_details_returns_lines_and_totals_only():
+    raw = {
+        **RAW_ORDER,
+        "products": [
+            {
+                "category": "Mejeri",
+                "internalGroupId": 9,
+                "products": [
+                    {
+                        "id": "701025",
+                        "title": "Cocio kakaomælk",
+                        "shortDescription": "4 x 25 cl",
+                        "quantity": 2,
+                        "price": {"value": 4750, "currency": "DKK"},
+                        "discount": {"value": 500, "currency": "DKK"},
+                        "image": {"source": "https://example.invalid/i.webp"},
+                        "trackingBlob": {"x": 1},
+                    }
+                ],
+            }
+        ],
+        "adjustments": [
+            {
+                "id": "2",
+                "title": "Ny smør",
+                "quantity": 1,
+                "price": {"value": 2000, "currency": "DKK"},
+                "originalProduct": {"id": "1", "title": "Gammelt smør", "adjustmentType": "Substituted",
+                                    "supplierNote": "x"},
+            }
+        ],
+        "summary": {"itemTotal": {"value": 50000, "currency": "DKK"}, "newFeeWeDoNotKnow": 1},
+        "coupons": [{"code": "SECRET10"}],
+        "invoiceUrl": "https://www.nemlig.com/webapi/order/GetPdf?orderid=12345678",
+        "deliveryDetails": {"deliveryAddress": {"streetName": "Vesterbrogade"}, "deliveryDoorCode": "9876"},
+    }
+    with mock.patch("nemlig_mcp.server.get_client") as get_client:
+        get_client.return_value.call = lambda fn, *args: raw
+        result = get_order_details("1012345678")
+
+    assert result["products"] == [
+        {
+            "category": "Mejeri",
+            "products": [
+                {
+                    "id": "701025",
+                    "title": "Cocio kakaomælk",
+                    "shortDescription": "4 x 25 cl",
+                    "quantity": 2,
+                    "price": 47.5,
+                    "discount": 5.0,
+                }
+            ],
+        }
+    ]
+    assert result["adjustments"] == [
+        {
+            "id": "2",
+            "title": "Ny smør",
+            "quantity": 1,
+            "price": 20.0,
+            "originalProduct": {"id": "1", "title": "Gammelt smør", "adjustmentType": "Substituted"},
+        }
+    ]
+    assert result["summary"] == {"itemTotal": 500.0}
+    for leaked in ("SECRET10", "GetPdf", "Vesterbrogade", "9876", "trackingBlob", "internalGroupId"):
+        assert leaked not in repr(result)
+
+
+def test_get_order_details_tolerates_an_unexpected_shape():
+    raw = {"id": "1", "products": ["junk", {"category": "X", "products": None}], "adjustments": 5, "summary": []}
+    with mock.patch("nemlig_mcp.server.get_client") as get_client:
+        get_client.return_value.call = lambda fn, *args: raw
+        result = get_order_details("1")
+
+    assert result == {"id": "1", "products": [{"category": "X", "products": []}], "adjustments": []}
+
+
+@pytest.mark.parametrize("bad", ["", "../basket", "12/34", "1?x=2", "12#3", "a" * 33, "1 2", "%2e%2e"])
+def test_ids_that_could_change_the_request_path_are_refused(bad):
+    with pytest.raises(ValueError, match="order_id"):
+        get_order_details(bad)
+    with pytest.raises(ValueError, match="product_id"):
+        get_product_details(bad)
+
+
+def test_timeout_adapter_fills_in_a_missing_timeout():
+    seen: dict = {}
+
+    def fake_send(self, request, **kwargs):
+        seen.update(kwargs)
+        return "response"
+
+    adapter = client_module._TimeoutAdapter()
+    with mock.patch.object(HTTPAdapter, "send", fake_send):
+        # requests passes timeout=None explicitly when the caller set none.
+        adapter.send(object(), timeout=None)
+    assert seen["timeout"] == client_module.REQUEST_TIMEOUT_SECONDS
+
+
+def test_timeout_adapter_keeps_an_explicit_timeout():
+    seen: dict = {}
+
+    def fake_send(self, request, **kwargs):
+        seen.update(kwargs)
+
+    with mock.patch.object(HTTPAdapter, "send", fake_send):
+        client_module._TimeoutAdapter().send(object(), timeout=3)
+    assert seen["timeout"] == 3
+
+
+def test_logged_in_session_gets_the_timeout_adapter():
+    session = requests.Session()
+    tokens = nemlig_cli.AuthTokens(xsrf_token="x", bearer_token="b", bearer_expires_at=0.0, session=session)
+
+    assert client_module._with_timeouts(tokens) is tokens
+    assert isinstance(session.get_adapter("https://www.nemlig.com/webapi/x"), client_module._TimeoutAdapter)
+
+
+def test_scrub_covers_fields_found_in_live_responses():
+    """Seen in real basket/order responses, and absent from the first denylist."""
+    payload = {
+        "KVHX": "01010101",
+        "DebitorId": 12345,
+        "Notes": "leave at the door",
+        "CreditCardId": 7,
+        "PaymentMethod": {"Type": "card"},
+        "NemligAccount": {"Balance": 0},
+        "TotalPrice": 10.0,
+    }
+    result = scrub(payload)
+
+    assert result == {
+        "KVHX": REDACTED,
+        "DebitorId": REDACTED,
+        "Notes": REDACTED,
+        "CreditCardId": REDACTED,
+        "PaymentMethod": REDACTED,
+        "NemligAccount": REDACTED,
+        "TotalPrice": 10.0,
+    }
