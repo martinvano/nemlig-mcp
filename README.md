@@ -60,8 +60,23 @@ sum a caller likely intended, so that is rejected up front.
 
 Basket and order responses embed the account holder's name, street address and
 phone number. Everything a tool returns lands in the model's context and in the
-conversation transcript, so those fields are replaced with a marker before they
-leave the server. See [`privacy.py`](src/nemlig_mcp/privacy.py).
+conversation transcript, so personal data is removed before it leaves the server:
+
+- `get_order_history` and `get_order_details` return an **allowlist** of fields
+  (ids, dates, status, totals, delivery window, line items). Anything else nemlig
+  sends, including personal fields added later, is dropped.
+- `get_basket` returns an allowlisted summary by default. With `full_basket` it
+  returns everything nemlig sends, minus a **denylist** of known personal fields
+  ([`privacy.py`](src/nemlig_mcp/privacy.py)), which is best-effort only.
+
+A single product's quantity is capped at 99 per call, so a typo or a misread
+recipe cannot put an absurd number in the basket. Order and product ids are
+checked (letters, digits, `-` and `_` only) before they reach the URL path, so
+a model-supplied id cannot redirect the request to another endpoint.
+
+The library sets no request timeouts, so this server adds default ones to the
+logged-in session (10 s connect, 30 s read); the login request itself remains
+unbounded.
 
 ## Setup
 
@@ -122,7 +137,7 @@ and make sure the file is gitignored:
 ### 4. Verify
 
 ```bash
-uv run pytest                        # 20 tests, no network, no credentials
+uv run pytest                        # 47 tests, no network, no credentials
 uv run python tests/smoke_stdio.py   # spawns the server, lists its tools
 ```
 
@@ -166,7 +181,7 @@ stream, and that is cheap insurance against a failure mode this severe.
 ## Development
 
 ```bash
-uv run pytest                        # 20 tests, no network, no credentials
+uv run pytest                        # 47 tests, no network, no credentials
 uv run python tests/smoke_stdio.py   # end-to-end over stdio
 ```
 

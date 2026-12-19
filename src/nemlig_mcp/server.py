@@ -8,6 +8,7 @@ charge a saved credit card is not something a model should hold.
 
 from __future__ import annotations
 
+import re
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -96,6 +97,60 @@ BASKET_LINE_FIELDS = (
     "CampaignAttribute",
 )
 
+# Order tools return an allowlist, not "everything minus known personal fields":
+# a denylist silently leaks any personal field nemlig adds or that was never
+# listed. The order API (productbff) embeds deliveryDetails (name, address,
+# customer id, door code, notes) and an invoice link next to the data wanted
+# here, so only these names pass; anything new nemlig adds is dropped until it
+# is added deliberately.
+ORDER_FIELDS = (
+    "id",
+    "orderStatus",
+    "deliveryType",
+    "price",
+    "editDeadline",
+    "timeslotInterval",
+    "deliveryInterval",
+    "deliveryTime",
+    "deliveryProgress",
+)
+ORDER_INTERVAL_FIELDS = ("start", "end")
+ORDER_SUMMARY_FIELDS = (
+    "itemCount",
+    "itemTotal",
+    "feeDepositCount",
+    "feeDeposit",
+    "feePackagingCount",
+    "feePackaging",
+    "feeDelivery",
+    "feeCard",
+    "discountCoupon",
+    "discountNemligAccount",
+    "total",
+    "vatPercentage",
+    "vat",
+)
+ORDER_LINE_FIELDS = (
+    "id",
+    "title",
+    "shortDescription",
+    "price",
+    "discount",
+    "quantity",
+    "adjustmentType",
+)
+ORIGINAL_PRODUCT_FIELDS = ("id", "title", "shortDescription", "price", "quantity", "adjustmentType")
+
+# Ids go straight into a URL path (nemlig_cli builds ".../orders/{id}" and
+# ".../productDetails/{id}"), and the model chooses them. Letters, digits, "-"
+# and "_" cover every id seen; "/", "..", "?" and "#" can never pass.
+_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,32}")
+
+# Upper bound for one product's quantity. The model chooses this number, and an
+# absurd one (a typo, a misread recipe, injected text in a product description)
+# is cheap to refuse here and tedious to undo in a real basket.
+MAX_QUANTITY = 99
+
 FULL_BASKET_DESCRIPTION = (
     "Return every field nemlig.com sends. Large: tens of KB for a typical "
     "basket. Leave false unless a field outside the summary is needed."
@@ -109,7 +164,11 @@ class BasketItem(BaseModel):
     quantity: int = Field(
         default=1,
         ge=0,
-        description="Units the basket should end up with. 0 removes the product.",
+        le=MAX_QUANTITY,
+        description=(
+            f"Units the basket should end up with, 0 to {MAX_QUANTITY}. "
+            "0 removes the product."
+        ),
     )
 
 
@@ -169,7 +228,7 @@ def _kroner(value: Any) -> Any:
     across every tool rather than leaving some amounts 100x larger.
     """
     if isinstance(value, dict):
-        if value.keys() == {"value", "currency"}:
+        if value.keys() == {"value", "currency"} and isinstance(value["value"], int | float):
             return value["value"] / 100
         return {key: _kroner(item) for key, item in value.items()}
     if isinstance(value, list):
@@ -177,8 +236,58 @@ def _kroner(value: Any) -> Any:
     return value
 
 
-def _present_order(order: dict[str, Any]) -> dict[str, Any]:
-    return _kroner(scrub(order))
+def _pick_order(order: dict[str, Any]) -> dict[str, Any]:
+    picked = _pick(order, ORDER_FIELDS)
+    for key in ("timeslotInterval", "deliveryInterval"):
+        if isinstance(picked.get(key), dict):
+            picked[key] = _pick(picked[key], ORDER_INTERVAL_FIELDS)
+    return picked
+
+
+def _pick_line(line: dict[str, Any]) -> dict[str, Any]:
+    picked = _pick(line, ORDER_LINE_FIELDS)
+    if isinstance(line.get("originalProduct"), dict):
+        picked["originalProduct"] = _pick(line["originalProduct"], ORIGINAL_PRODUCT_FIELDS)
+    return picked
+
+
+def _dicts(value: Any) -> list[dict[str, Any]]:
+    """The dict items of ``value`` if it is a list, else nothing."""
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _present_order_history(history: dict[str, Any]) -> dict[str, Any]:
+    """Reduce open and delivered order lists to summary fields only."""
+    history = scrub(history)
+    presented = {
+        "open_orders": [_pick_order(o) for o in _dicts(history.get("open_orders"))],
+        "delivered_orders": [_pick_order(o) for o in _dicts(history.get("delivered_orders"))],
+        "delivered_total": history.get("delivered_total"),
+    }
+    return _kroner(presented)
+
+
+def _present_order_details(order: dict[str, Any]) -> dict[str, Any]:
+    """Reduce one order to its lines and totals; everything else is dropped."""
+    order = scrub(order)
+    presented = _pick_order(order)
+    groups = []
+    for group in _dicts(order.get("products")):
+        groups.append({
+            "category": group.get("category"),
+            "products": [_pick_line(line) for line in _dicts(group.get("products"))],
+        })
+    presented["products"] = groups
+    presented["adjustments"] = [_pick_line(line) for line in _dicts(order.get("adjustments"))]
+    if isinstance(order.get("summary"), dict):
+        presented["summary"] = _pick(order["summary"], ORDER_SUMMARY_FIELDS)
+    return _kroner(presented)
+
+
+def _checked_id(value: str, what: str) -> str:
+    if not isinstance(value, str) or not _ID_PATTERN.fullmatch(value):
+        raise ValueError(f"{what} must be 1-32 letters, digits, '-' or '_'; got {value!r}")
+    return value
 
 
 def _apply_quantity(item: BasketItem) -> dict[str, Any]:
@@ -208,7 +317,7 @@ def search_products(query: str, limit: int = 10) -> list[dict[str, Any]]:
         Id with get_product_details or set_basket_quantity.
     """
     limit = max(1, min(limit, 50))
-    return get_client().call(nemlig_cli.search_products, query, limit)
+    return scrub(get_client().call(nemlig_cli.search_products, query, limit))
 
 
 @server.tool(annotations=READ_ONLY)
@@ -218,8 +327,9 @@ def get_product_details(product_id: str) -> dict[str, Any]:
     Args:
         product_id: Product Id from search_products, e.g. "5070417".
     """
+    product_id = _checked_id(product_id, "product_id")
     try:
-        return get_client().call(nemlig_cli.get_product_details, product_id)
+        return scrub(get_client().call(nemlig_cli.get_product_details, product_id))
     except nemlig_cli.ProductNotFoundError as exc:
         raise ValueError(f"No product with id {product_id!r}: {exc}") from exc
 
@@ -256,13 +366,14 @@ def set_basket_quantity(
 
     Args:
         product_id: Product Id from search_products, e.g. "5070417".
-        quantity: Units the basket should end up with. 0 removes the product.
+        quantity: Units the basket should end up with, 0 to 99. 0 removes the
+            product.
 
     Returns:
         The updated basket, summarised as in get_basket unless full_basket.
     """
-    if quantity < 0:
-        raise ValueError(f"quantity must be 0 or greater, got {quantity}")
+    if not 0 <= quantity <= MAX_QUANTITY:
+        raise ValueError(f"quantity must be between 0 and {MAX_QUANTITY}, got {quantity}")
     return _present_basket(
         get_client().call(nemlig_cli.add_to_basket, product_id, quantity), full_basket
     )
@@ -334,12 +445,13 @@ def get_order_history(skip: int = 0, take: int = 10) -> dict[str, Any]:
         delivered_orders: one page of delivered orders.
         delivered_total: how many delivered orders exist in all.
         Each order has id (the order number shown on nemlig.com), price in DKK
-        and timeslotInterval in UTC. Use id with get_order_details.
+        and timeslotInterval in UTC. Use id with get_order_details. Nothing
+        else nemlig sends is returned, so no address or contact details.
     """
     client = get_client()
     take = max(1, min(take, 50))
     delivered = client.call(nemlig_cli.get_delivered_orders, max(0, skip), take)
-    return _present_order({
+    return _present_order_history({
         "open_orders": client.call(nemlig_cli.get_open_orders),
         "delivered_orders": delivered.get("orders", []),
         "delivered_total": delivered.get("totalCount"),
@@ -352,14 +464,15 @@ def get_order_details(order_id: str) -> dict[str, Any]:
 
     Lines are grouped by category under products. A line's price is the line
     total, not the unit price. Substituted items are listed under adjustments.
-    Amounts are in DKK. The delivery address is redacted.
+    Amounts are in DKK. No address or contact details are returned.
 
     Args:
         order_id: Order id from get_order_history, i.e. the order number shown
             on nemlig.com, e.g. "1012345678".
     """
+    order_id = _checked_id(order_id, "order_id")
     try:
-        return _present_order(get_client().call(nemlig_cli.get_order_details, order_id))
+        return _present_order_details(get_client().call(nemlig_cli.get_order_details, order_id))
     except nemlig_cli.OrderNotFoundError as exc:
         raise ValueError(str(exc)) from exc
 
