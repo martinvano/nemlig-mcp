@@ -149,8 +149,17 @@ Building this surfaced two problems in `nemlig_cli`, both fixed upstream in
 2. **Progress was written to stdout**, which on a stdio MCP server is the
    JSON-RPC transport. It now renders to stderr, and only when stderr is a tty.
 
-Because of that fix, `nemlig-cli` is pinned to a commit that includes it. The
-`quiet()` wrapper in [`_compat.py`](src/nemlig_mcp/_compat.py) is kept anyway:
+Because of that fix, `nemlig-cli` is pinned to an exact commit SHA in
+`pyproject.toml`, not to a branch or `main`, so a push to that repository cannot
+change the code that handles your password. Bump it deliberately, after reading
+the diff. It currently points at the head of
+[eisbaw/nemlig_cli#8](https://github.com/eisbaw/nemlig_cli/pull/8) (the
+`productbff` API for search, product details and orders), published from
+`kraenhansen/nemlig_cli` because that PR is not merged yet; once it is, switch
+to `eisbaw/nemlig_cli` at the merge commit. Run with `uv sync --locked` /
+`uv run --locked` so the lockfile is never silently re-resolved.
+
+The `quiet()` wrapper in [`_compat.py`](src/nemlig_mcp/_compat.py) is kept anyway:
 a single stray `print()` anywhere in a dependency would corrupt the protocol
 stream, and that is cheap insurance against a failure mode this severe.
 
