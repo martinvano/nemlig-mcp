@@ -7,10 +7,15 @@ requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
     "mcp>=2.0.0",
-    # Not on PyPI, so installed from git; uv.lock pins the exact commit.
-    # Tracks the branch of eisbaw/nemlig_cli#8 (productbff API) until it merges;
-    # switch back to eisbaw/nemlig_cli@main then.
-    "nemlig-cli @ git+https://github.com/kraenhansen/nemlig_cli.git@productbff-search-details",
+    # Not on PyPI, so installed from git. Pinned to a reviewed commit SHA rather
+    # than a branch or `main`, so neither a stray `uv lock --upgrade` nor a push
+    # to the repository can change the code that handles the account password.
+    # Bump deliberately, after reading the diff.
+    #
+    # This is the head of eisbaw/nemlig_cli#8 (productbff API, still open),
+    # published from kraenhansen/nemlig_cli. Once it merges, point this at
+    # eisbaw/nemlig_cli at the merge commit instead.
+    "nemlig-cli @ git+https://github.com/kraenhansen/nemlig_cli.git@de3917fd8d031b9120a0fd6069e6e2f91db67410",
     # nemlig_cli imports readline at module level, which does not exist on
     # Windows. pyreadline3 provides it.
     "pyreadline3; sys_platform == 'win32'",
